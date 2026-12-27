@@ -11,7 +11,7 @@ import httpx
 import openai
 import pytest
 
-from companion.headless import MAX_SCHEMA_ARG, find_claude, schema_arg
+from companion.headless import MAX_SCHEMA_ARG, find_claude, render_prompt, schema_arg
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "agents"))
 import trip_agent  # noqa: E402
@@ -149,6 +149,25 @@ async def test_cli_that_cannot_start_fails_the_execution(gw, headless, tmp_path)
     assert [e["status"] for e in (await gw.get("/api/executions")).json()] == ["failed"]
 
 
+async def test_unexpected_error_fails_the_execution(gw, headless, monkeypatch):
+    async def broken(*a):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(gw.app.state.headless, "answer", broken)
+    with pytest.raises(RuntimeError):
+        await gw.post("/v1/chat/completions", json={"model": "claude-headless", "messages": [{"role": "user", "content": "x"}]})
+    assert [e["status"] for e in (await gw.get("/api/executions")).json()] == ["failed"]
+
+
+@pytest.mark.parametrize("choice, example", [
+    (None, "a"), ("required", "a"), ("none", None), ({"type": "none"}, None),
+    ({"type": "function", "function": {"name": "b"}}, "b"), ({"type": "tool", "name": "b"}, "b"),
+])
+def test_tool_reminder_agrees_with_tool_choice(choice, example):
+    text = render_prompt({"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "a"}, {"name": "b"}], "tool_choice": choice})
+    assert [n for n in "ab" if f'"name": "{n}"' in text] == ([example] if example else [])
+
+
 async def test_batch_files_are_never_run(gw, headless, tmp_path):
     """cmd.exe would execute commands hidden in a tool name."""
     ran = tmp_path / "ran.txt"
@@ -159,6 +178,7 @@ async def test_batch_files_are_never_run(gw, headless, tmp_path):
     body = {"model": "claude-headless", "messages": [{"role": "user", "content": "x"}]}
     r = await gw.post("/v1/chat/completions", json=body)
     assert r.status_code == 503 and "batch file" in r.json()["detail"] and not ran.exists()
+    assert not (await gw.get("/api/bridge/backends")).json()["headless"]["available"]
 
     real = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
     real.parent.mkdir(parents=True)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -109,7 +110,12 @@ class Settings(BaseSettings):
         else:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(secrets.token_urlsafe(32))
-        return self.token_path.read_text(encoding="utf-8").strip()
+        for _ in range(20):  # another process may have created the file and not written it yet
+            if token := self.token_path.read_text(encoding="utf-8").strip():
+                return token
+            time.sleep(0.05)
+        # An empty token would match a request that sends none.
+        raise RuntimeError(f"{self.token_path} is empty; delete it and start again")
 
     def public_view(self) -> dict:
         return {

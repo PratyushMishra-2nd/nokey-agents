@@ -16,7 +16,8 @@ Loop:
    `response_format` and `tool_choice`. No commentary for the user inside the answer. If `truncated` is
    true, first read every other part with `read_model_request`. If `images` is set, look at each with
    `view_request_image` first. If the answer is refused with `invalid_arguments` or `invalid_json`, fix what
-   the error names and answer again.
+   the error names and answer again. If it fails with `expired` or `already_answered`, don't retry: go back to
+   step 1.
    Always answer with `next_wait_seconds` 20: the result's `request` is the next request, already claimed, so
    repeat this step with it. If it has `continues`, it is that earlier request plus `new_messages`; look only at
    the images in `new_images`. If you can no longer see the earlier request in full, read this one with

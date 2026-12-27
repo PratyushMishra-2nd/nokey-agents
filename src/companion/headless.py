@@ -114,10 +114,13 @@ def render_system(req: dict, plain: bool = False) -> str:
 def render_prompt(req: dict) -> str:
     parts = []
     choice = req.get("tool_choice")
+    example = req["tools"][0]["name"] if req.get("tools") else None
     if choice in ("required", "any") or (isinstance(choice, dict) and choice.get("type") in ("any", "tool", "function")):
         name = (choice.get("function") or {}).get("name") or choice.get("name") if isinstance(choice, dict) else None
+        example = name or example
         parts.append(f"You must call {'the tool ' + name if name else 'at least one tool'} in this reply.")
     elif choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none"):
+        example = None
         parts.append("Do not call any tool in this reply.")
     fmt = req.get("response_format") or {}
     if fmt.get("type") == "json_object":
@@ -136,7 +139,7 @@ def render_prompt(req: dict) -> str:
             text += f"\n(called tool {c['name']} id={c.get('id')} with {json.dumps(c.get('arguments', {}))})"
         lines.append(text)
     parts.append("<conversation>\n" + "\n\n".join(lines) + "\n</conversation>\nWrite the next assistant turn."
-                 + (TOOL_REMINDER % json.dumps(req["tools"][0]["name"]) if req.get("tools") else ""))
+                 + (TOOL_REMINDER % json.dumps(example) if example else ""))
     return "\n\n".join(parts)
 
 
@@ -150,7 +153,7 @@ class HeadlessBackend:
     def status(self) -> dict:
         exe = self.command_prefix or find_claude(self.settings)
         token = bool(self.settings.claude_oauth_token) or bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
-        return {"cli": " ".join(exe) if isinstance(exe, list) else exe, "available": bool(exe),
+        return {"cli": " ".join(exe) if isinstance(exe, list) else exe, "available": bool(exe) and not is_batch(exe[0] if isinstance(exe, list) else exe),
                 "oauth_token_configured": token, "model": self.settings.headless_model or "CLI default",
                 "concurrency": self.settings.headless_concurrency, "timeout_s": self.settings.headless_timeout_s}
 

@@ -21,6 +21,7 @@ import logging
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -205,11 +206,14 @@ class Bridge:
         await self.scrub(task_id)
         return ans, usage
 
-    async def _expire(self, task_id: str, execution_id: str, why: str) -> None:
+    async def _expire(self, task_id: str, execution_id: str, why: str, *, if_open: bool = False) -> None:
+        """`if_open` is for a caller that works from an older list: a request answered meanwhile stays as it is."""
         async with self.core.sessions() as s:
-            await s.execute(update(SessionTask).where(SessionTask.id == task_id, SessionTask.status.in_(["open", "claimed"]))
+            done = await s.execute(update(SessionTask).where(SessionTask.id == task_id, SessionTask.status.in_(["open", "claimed"]))
                             .values(status="expired", resolved_at=utcnow()))
             await s.commit()
+        if if_open and not done.rowcount:
+            return
         await self.core.set_status(execution_id, status="failed", error=why)
         await self.scrub(task_id)
 
@@ -232,9 +236,11 @@ class Bridge:
                                      .order_by(SessionTask.created_at))).all()
         return [t for t in tasks if self._live(t)]
 
-    async def next_request(self, wait_s: float, claimer: str = "session") -> SessionTask | None:
+    async def next_request(self, wait_s: float, claimer: str = "session",
+                           gone: Callable[[], bool] | None = None) -> SessionTask | None:
         """Hands out the oldest unclaimed request and claims it, so parallel servers
-        each get a different one. A claim not answered within the TTL is handed out again."""
+        each get a different one. A claim not answered within the TTL is handed out again.
+        `gone` tells whether the server hung up while it waited; it then gets no claim."""
         deadline = time.monotonic() + wait_s
         while True:
             arrived = self.arrived
@@ -252,6 +258,8 @@ class Bridge:
                         if self.free_slots(await self._live_tasks()) == 0:
                             full = True
                             continue
+                        if gone is not None and gone():
+                            return None
                         async with self.core.sessions() as s:
                             row = await s.get(SessionTask, t.id)
                             if row is None or row.status not in ("open", "claimed") or self._claim_fresh(row):
@@ -263,7 +271,7 @@ class Bridge:
                 # mid-flight); only expire ones that are stale or whose caller gave up.
                 if fut is not None or _age_s(t.created_at) > 10:
                     await self._expire(t.id, t.execution_id, "caller disconnected" if fut is not None
-                                       else "gateway restarted before it was answered")
+                                       else "gateway restarted before it was answered", if_open=True)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -343,7 +351,7 @@ class Bridge:
                 task.status, task.response = "expired", None
                 await s.commit()
                 raise closed(task)
-        fut.set_result(ans)
+            fut.set_result(ans)  # right after the check: the agent could give up during any await between them
         return {"request_id": task_id, "delivered": True, "tool_calls": [c.name for c in ans.tool_calls]}
 
 
@@ -488,7 +496,7 @@ def view_after(task: SessionTask, seen: SessionTask | None) -> dict | None:
     if len(images) > len(images_before):
         out["new_images"] = list(range(len(images_before) + 1, len(images) + 1))
     out["instructions"] = (f"Same system prompt, tools and earlier messages as request {seen.id}; `new_messages` follow them. Answer as "
-                           "before. If you no longer have that request in full, call read_model_request, part 1 onwards, first, "
+                           f"before. If you no longer have {seen.id} in full, first call read_model_request with request_id {task.id}, part 1 onwards, "
                            "and if it returns `images`, look at every one with view_request_image.")
     return out if len(json.dumps(out, ensure_ascii=False)) <= PART_CHARS else None
 
@@ -730,7 +738,18 @@ def make_router(token: str, core_of) -> APIRouter:
         # Splitting is opt-in: an MCP server from before read_model_request could not fetch the rest.
         check(authorization, "")
         b = bridge(request)
-        task = await b.next_request(min(max(wait, 0), 55), x_companion_actor)
+        await request.body()  # so that the next message is the hang-up
+
+        # Not request.is_disconnected(): behind the gateway's middleware it always says no.
+        async def listen() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        listener = asyncio.create_task(listen())
+        try:
+            task = await b.next_request(min(max(wait, 0), 55), x_companion_actor, listener.done)
+        finally:
+            listener.cancel()
         if task is None:
             return {"request": None}
         if after:

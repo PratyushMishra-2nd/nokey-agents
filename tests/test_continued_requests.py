@@ -73,6 +73,27 @@ async def test_unchanged_constraints_still_continue(gw):
     assert req["continues"] == seen and req["max_tokens"] == 50
 
 
+@pytest.mark.parametrize("field", ["agent", "tag", "format"])
+async def test_another_agent_is_never_a_continuation(gw, field):
+    from companion.bridge import view_after
+
+    old = {"agent": "a", "tag": "t", "format": "openai", "messages": FIRST}
+    seen = SessionTask(id="one", kind="llm", payload=old)
+    new = {**old, "messages": SECOND}
+    assert view_after(SessionTask(id="two", kind="llm", payload=new), seen)["continues"] == "one"
+    assert view_after(SessionTask(id="two", kind="llm", payload={**new, field: "other"}), seen) is None
+
+
+async def test_new_images_are_listed_and_a_swapped_one_is_noticed(gw):
+    from companion.bridge import view_after
+
+    old = {"messages": FIRST, "images": ["cat"]}
+    seen = SessionTask(id="one", kind="llm", payload=old)
+    more = view_after(SessionTask(id="two", kind="llm", payload={"messages": SECOND, "images": ["cat", "dog", "owl"]}), seen)
+    assert more["new_images"] == [2, 3] and "request_id two" in more["instructions"]
+    assert view_after(SessionTask(id="two", kind="llm", payload={"messages": SECOND, "images": ["dog"]}), seen) is None
+
+
 async def test_rereading_a_continued_request_tells_of_earlier_images(gw):
     picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
     first = [FIRST[0], {"role": "user", "content": [{"type": "text", "text": "look around"}, picture]}]
@@ -142,6 +163,72 @@ async def test_agent_that_gives_up_while_an_answer_is_saved(gw, monkeypatch):
     assert (await call).status_code == 499
     async with gw.core.sessions() as s:
         assert (await s.get(SessionTask, req["request_id"])).status == "expired"
+    assert [e["status"] for e in (await gw.get("/api/executions")).json()] == ["failed"] and gw.bridge.tags == {}
+
+
+async def test_answer_counts_from_the_moment_it_is_saved(gw, monkeypatch):
+    """The agent hangs up while the session that saved the answer closes."""
+    call = await ask(gw)
+    req = await claim(gw)
+    fut, sessions = gw.bridge.waiters[req["request_id"]], gw.core.sessions
+
+    class HangUpOnClose:
+        def __init__(self):
+            self.session = sessions()
+
+        async def __aenter__(self):
+            return await self.session.__aenter__()
+
+        async def __aexit__(self, *error):
+            await self.session.__aexit__(*error)
+            fut.cancel()
+
+    monkeypatch.setattr(gw.core, "sessions", HangUpOnClose)
+    r = await answer(gw, req, content="just in time")
+    assert r.status_code == 200 and (await call).json()["choices"][0]["message"]["content"] == "just in time"
+
+
+async def test_poll_with_an_old_list_leaves_an_answered_request_alone(gw):
+    call = await ask(gw)
+    req = await claim(gw)
+    await answer(gw, req, content="done")
+    await call
+    async with gw.core.sessions() as s:
+        task = await s.get(SessionTask, req["request_id"])
+    await gw.bridge._expire(task.id, task.execution_id, "caller disconnected", if_open=True)
+    assert [e["status"] for e in (await gw.get("/api/executions")).json()] == ["succeeded"]
+
+
+async def test_chat_that_hung_up_claims_nothing(live_gateway):  # noqa: F811
+    import httpx
+
+    base, token = f"http://127.0.0.1:{live_gateway.port}", live_gateway.gateway_token()
+    async with httpx.AsyncClient(base_url=base, headers={"Authorization": f"Bearer {token}"}, timeout=30) as c:
+        with pytest.raises(httpx.ReadTimeout):
+            await c.get("/api/bridge/next", params={"wait": 20}, timeout=1)
+        call = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "claude-session", "messages": FIRST}))
+        await asyncio.sleep(3)  # longer than the abandoned poll takes to look again
+        req = (await c.get("/api/bridge/next", params={"wait": 5})).json()["request"]
+        assert req is not None
+        await c.post(f"/api/bridge/{req['request_id']}/answer", json={"content": "hi"})
+        assert (await call).status_code == 200
+
+
+async def test_failed_wait_does_not_hide_a_delivered_answer(monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from companion import mcp_server
+
+    async def delivered(*a, **k):
+        return {"delivered": True}
+
+    async def broken(*a):
+        raise ToolError("gateway request failed")
+
+    monkeypatch.setattr(mcp_server, "_call", delivered)
+    monkeypatch.setattr(mcp_server, "_next_request", broken)
+    out = await mcp_server.answer_model_request(None, "r1", content="x", next_wait_seconds=1)
+    assert out == {"delivered": True, "request": None, "next_error": "gateway request failed"}
 
 
 async def test_undo_never_hands_out_a_step_number_twice(gw):
@@ -152,6 +239,13 @@ async def test_undo_never_hands_out_a_step_number_twice(gw):
     gw.bridge.runs.undo(one)
     assert (await gw.bridge.runs.begin(live, req)).n == 3
     assert isinstance(two, Step) and AnswerIn()
+
+
+def test_empty_token_is_refused(settings):
+    settings.gateway_token()
+    settings.token_path.write_text("")
+    with pytest.raises(RuntimeError, match="is empty"):
+        settings.gateway_token()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no file modes")
