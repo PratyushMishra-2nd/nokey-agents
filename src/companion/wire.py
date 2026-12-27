@@ -101,6 +101,16 @@ def _loads(s: Any) -> Any:
         return {"_raw": s}
 
 
+def whole_text(value: Any) -> Any:
+    """Replaces halves of a character pair, such as an emoji cut in two by an agent that shortens text. JSON can
+    carry them, but they can't be saved or sent on."""
+    if isinstance(value, str):
+        return value if value.isascii() else value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, dict):
+        return {whole_text(k): whole_text(v) for k, v in value.items()}
+    return [whole_text(v) for v in value] if isinstance(value, list) else value
+
+
 def _with_images(req: dict, images: list[dict]) -> dict:
     return {**req, "images": images} if images else req
 
@@ -169,21 +179,23 @@ class ResponseStore:
 
     def __init__(self, limit: int = 200):
         self.limit = limit
-        self.items: OrderedDict[str, tuple[list[dict], list[dict]]] = OrderedDict()
+        self.items: OrderedDict[str, tuple[list[dict], list[dict], list[str]]] = OrderedDict()
 
-    def get(self, response_id: str) -> tuple[list[dict], list[dict]]:
+    def get(self, response_id: str) -> tuple[list[dict], list[dict], list[str]]:
         if response_id not in self.items:
             raise HTTPException(404, f"previous_response_id {response_id} isn't known; the gateway keeps the last {self.limit} "
                                      "until it restarts")
         return self.items[response_id]
 
-    def put(self, response_id: str, messages: list[dict], images: list[dict]) -> None:
-        self.items[response_id] = (messages, images)
+    def put(self, response_id: str, messages: list[dict], images: list[dict], system: list[str]) -> None:
+        self.items[response_id] = (messages, images, system)
         while len(self.items) > self.limit:
             self.items.popitem(last=False)
 
 
 def normalize_responses(body: dict, store: ResponseStore) -> dict:
+    """`input_system` holds the system messages that were part of `input`. Unlike `instructions`, they belong to the
+    conversation, so a later request with `previous_response_id` needs them again."""
     for key in ("background", "conversation", "prompt"):
         if body.get(key):
             raise HTTPException(400, f"`{key}` isn't supported on the Responses API here")
@@ -194,10 +206,10 @@ def normalize_responses(body: dict, store: ResponseStore) -> dict:
         tools.append({"name": t["name"], "description": t.get("description") or "", "parameters": t.get("parameters") or {}})
     messages: list[dict] = []
     images: list[dict] = []
+    system: list[str] = []
     if body.get("previous_response_id"):
-        old, old_images = store.get(body["previous_response_id"])
-        messages, images = list(old), list(old_images)
-    system = [body["instructions"]] if body.get("instructions") else []
+        old, old_images, old_system = store.get(body["previous_response_id"])
+        messages, images, system = list(old), list(old_images), list(old_system)
     items = body.get("input") or []
     for item in [{"role": "user", "content": items}] if isinstance(items, str) else items:
         kind = item.get("type") or "message"
@@ -218,7 +230,9 @@ def normalize_responses(body: dict, store: ResponseStore) -> dict:
             messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": _text(item.get("output"), images)})
         elif kind != "reasoning":
             messages.append({"role": "user", "content": _omitted(kind)})
-    req = {"format": "responses", "model": body.get("model"), "system": "\n\n".join(system), "messages": messages,
+    instructions = [body["instructions"]] if body.get("instructions") else []
+    req = {"format": "responses", "model": body.get("model"), "system": "\n\n".join(instructions + system), "messages": messages,
+           "input_system": system,
            "tools": tools, "tool_choice": body.get("tool_choice"), "max_tokens": body.get("max_output_tokens"),
            "response_format": None}
     fmt = (body.get("text") or {}).get("format") or {}

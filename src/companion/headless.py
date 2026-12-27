@@ -17,6 +17,7 @@ so tool calling is emulated, then validated against the offered tools.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -212,8 +213,10 @@ async def _stream_text(proc: asyncio.subprocess.Process, prompt: bytes, emit: Ca
     """Passes text on as the CLI prints it. Returns the final result line, like `communicate` does."""
     assert proc.stdin and proc.stdout and proc.stderr
     errors = asyncio.create_task(proc.stderr.read())
-    proc.stdin.write(prompt)
-    await proc.stdin.drain()
+    # A CLI that stops before it has read the prompt says why in its output, so read that, like `communicate` does.
+    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        proc.stdin.write(prompt)
+        await proc.stdin.drain()
     proc.stdin.close()
     result = buffer = b""
     # Not readline: one event can be longer than its limit.
