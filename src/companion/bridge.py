@@ -36,7 +36,7 @@ from companion.models import Execution, SessionTask, utcnow
 from companion.runs import Runs
 from companion.telemetry import tracer
 from companion.wire import (BRIDGE_MODEL, BUILD, EVENTS, AnswerIn, ResponseStore, ToolCallIn, conversation_after,
-                            normalize_anthropic, normalize_openai, normalize_responses, sse)
+                            normalize_anthropic, normalize_openai, normalize_responses, sse, whole_text)
 
 HEADLESS_MODEL = "claude-headless"
 
@@ -488,6 +488,8 @@ def make_router(token: str, core_of) -> APIRouter:
             normalized = normalize_responses(body, b.responses)
         else:
             normalized = normalize_openai(body) if fmt == "openai" else normalize_anthropic(body)
+        normalized = whole_text(normalized)
+        input_system = normalized.pop("input_system", [])
         if not normalized["messages"]:
             raise HTTPException(400, f"{'input' if fmt == 'responses' else 'messages'} must not be empty")
         run_id = request.scope.get("nokey_run")
@@ -527,7 +529,8 @@ def make_router(token: str, core_of) -> APIRouter:
 
         def remember(full: dict) -> dict:
             if fmt == "responses" and body.get("store") is not False:
-                b.responses.put(full["id"], conversation_after(normalized, full), normalized.get("images") or [])
+                b.responses.put(full["id"], conversation_after(normalized, full), normalized.get("images") or [],
+                                input_system)
             return full
 
         if body.get("stream"):
