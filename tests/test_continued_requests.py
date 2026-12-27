@@ -1,0 +1,130 @@
+"""A chat that serves a whole run gets each later request as only its new messages, and two
+answers to one request can't both win."""
+
+import asyncio
+import os
+import stat
+import sys
+
+import pytest
+from mcp.client.client import Client
+
+from companion.models import SessionTask
+from companion.runs import Live, RunIn, Step
+from companion.wire import AnswerIn
+from tests.test_mcp_contract import live_gateway, stdio_params  # noqa: F401  (fixture)
+from tests.test_serving_limits import OPENAI_TOOLS, answer, ask, claim
+
+FIRST = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "look around"}]
+CALL = {"id": "c1", "type": "function", "function": {"name": "look", "arguments": "{}"}}
+SECOND = [*FIRST, {"role": "assistant", "content": None, "tool_calls": [CALL]}, {"role": "tool", "tool_call_id": "c1", "content": "a tree"}]
+
+
+async def first_step(gw, **body):
+    call = await ask(gw, messages=FIRST, tools=OPENAI_TOOLS, **body)
+    req = await claim(gw)
+    await answer(gw, req, tool_calls=[{"name": "look", "arguments": {}}])
+    await call
+    return req["request_id"]
+
+
+async def next_after(gw, seen, messages, **body):
+    call = await ask(gw, messages=messages, **{"tools": OPENAI_TOOLS, **body})
+    req = (await gw.get("/api/bridge/next", params={"wait": 0, "split": True, "after": seen})).json()["request"]
+    await answer(gw, req, content="done")
+    assert (await call).status_code == 200
+    return req
+
+
+async def test_continued_request_has_only_new_messages(gw):
+    seen = await first_step(gw)
+    req = await next_after(gw, seen, SECOND)
+    assert req["continues"] == seen and [m["role"] for m in req["new_messages"]] == ["assistant", "tool"]
+    assert not {"system", "tools", "messages"} & set(req) and req["expires_in_s"] > 0
+
+
+async def test_anything_else_comes_in_full(gw):
+    seen = await first_step(gw)
+    changed_system = [{"role": "system", "content": "Be rude."}, *SECOND[1:]]
+    edited_history = [FIRST[0], {"role": "user", "content": "other"}, *SECOND[2:]]
+    big = [*SECOND[:3], {**SECOND[3], "content": "x" * 30_000}]
+    for messages, body in ((changed_system, {}), (edited_history, {}), (FIRST, {}), (big, {}), (SECOND, {"tools": OPENAI_TOOLS[:1]})):
+        assert "continues" not in await next_after(gw, seen, messages, **body)
+    assert "continues" not in await next_after(gw, "unknown", SECOND)
+
+
+async def test_removed_text_cannot_be_continued(gw):
+    gw.core.settings.bridge_retention_days = 0
+    seen = await first_step(gw)
+    req = await next_after(gw, seen, SECOND)
+    assert "continues" not in req and req["system"] == "You are helpful."
+
+
+async def test_answering_over_mcp_brings_the_next_request(live_gateway):  # noqa: F811
+    import httpx
+
+    base, token = f"http://127.0.0.1:{live_gateway.port}", live_gateway.gateway_token()
+    async with httpx.AsyncClient(base_url=base, headers={"Authorization": f"Bearer {token}"}, timeout=60) as agent:
+        async def run():
+            for messages in (FIRST, SECOND):
+                r = await agent.post("/v1/chat/completions", json={"model": "claude-session", "messages": messages, "tools": OPENAI_TOOLS})
+            return r.json()["choices"][0]["message"]["content"]
+
+        run_task = asyncio.create_task(run())
+        async with Client(stdio_params(live_gateway)) as c:
+            async def call(tool, **args):
+                return (await c.call_tool(tool, args)).structured_content
+
+            one = (await call("wait_for_model_request", wait_seconds=20))["request"]
+            out = await call("answer_model_request", request_id=one["request_id"], next_wait_seconds=20,
+                             tool_calls=[{"name": "look", "arguments": {}}])
+            two = out["request"]
+            assert out["delivered"] and two["continues"] == one["request_id"] and two["new_messages"][-1]["content"] == "a tree"
+            full = await call("read_model_request", request_id=two["request_id"], part=1)
+            assert "You are helpful." in full["text"]
+            last = await call("answer_model_request", request_id=two["request_id"], content="I see a tree", next_wait_seconds=1)
+            assert last["delivered"] and last["request"] is None
+        assert await run_task == "I see a tree"
+
+
+async def test_only_one_of_two_simultaneous_answers_is_delivered(gw):
+    call = await ask(gw)
+    req = await claim(gw)
+    results = await asyncio.gather(answer(gw, req, content="a"), answer(gw, req, content="b"))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    winner = "a" if results[0].status_code == 200 else "b"
+    assert (await call).json()["choices"][0]["message"]["content"] == winner
+
+
+async def test_agent_that_gives_up_while_an_answer_is_saved(gw, monkeypatch):
+    call = await ask(gw)
+    req = await claim(gw)
+    fut = gw.bridge.waiters[req["request_id"]]
+    monkeypatch.setattr("companion.bridge.check_answer", lambda *a: asyncio.get_running_loop().call_soon(fut.cancel))
+    r = await answer(gw, req, content="late")
+    assert r.status_code == 410 and "expired" in r.text
+    assert (await call).status_code == 499
+    async with gw.core.sessions() as s:
+        assert (await s.get(SessionTask, req["request_id"])).status == "expired"
+
+
+async def test_undo_never_hands_out_a_step_number_twice(gw):
+    run = await gw.bridge.runs.create(RunIn(agent="a"))
+    live = Live(run, 0)
+    req = {"messages": [{"role": "user", "content": "x"}]}
+    one, two = await gw.bridge.runs.begin(live, req), await gw.bridge.runs.begin(live, req)
+    gw.bridge.runs.undo(one)
+    assert (await gw.bridge.runs.begin(live, req)).n == 3
+    assert isinstance(two, Step) and AnswerIn()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no file modes")
+def test_token_and_folder_are_private(settings):
+    def mode(p):
+        return stat.S_IMODE(os.stat(p).st_mode)
+
+    settings.home.chmod(0o755)
+    token = settings.gateway_token()
+    assert mode(settings.home) == 0o700 and mode(settings.token_path) == 0o600
+    settings.token_path.chmod(0o644)  # made by an older version
+    assert settings.gateway_token() == token and mode(settings.token_path) == 0o600

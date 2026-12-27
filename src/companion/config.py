@@ -9,6 +9,7 @@ itself authenticates.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 from functools import lru_cache
@@ -87,7 +88,11 @@ class Settings(BaseSettings):
         return self.home / "checkpoints.db"
 
     def ensure_home(self) -> None:
-        self.home.mkdir(parents=True, exist_ok=True)
+        """The folder holds the token, provider keys and stored prompts, so other users of the machine get no access.
+        Windows ignores the mode; a user's profile folder is private there."""
+        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with contextlib.suppress(OSError):  # one made by an older version, or a filesystem without modes
+            self.home.chmod(0o700)
 
     def gateway_token(self) -> str:
         """Shared secret between gateway, MCP server and dashboard.
@@ -96,8 +101,14 @@ class Settings(BaseSettings):
         posting to the gateway, so every API call also needs this token.
         """
         self.ensure_home()
-        if not self.token_path.exists():
-            self.token_path.write_text(secrets.token_urlsafe(32), encoding="utf-8")
+        try:
+            fd = os.open(self.token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                self.token_path.chmod(0o600)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(secrets.token_urlsafe(32))
         return self.token_path.read_text(encoding="utf-8").strip()
 
     def public_view(self) -> dict:

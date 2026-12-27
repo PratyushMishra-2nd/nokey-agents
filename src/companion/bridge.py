@@ -66,6 +66,7 @@ class Bridge:
         self.timeout_s = timeout_s
         self.claim_ttl_s = claim_ttl_s
         self.claim_lock = asyncio.Lock()
+        self.answer_lock = asyncio.Lock()
         self.waiters: dict[str, asyncio.Future[AnswerIn]] = {}
         self.tags: dict[str, str | None] = {}
         self.arrived = asyncio.Event()
@@ -188,6 +189,7 @@ class Bridge:
                 raise
             finally:
                 self.waiters.pop(task_id, None)
+                tag = self.tags.pop(task_id, None)
             usage = {"input": _estimate_tokens(normalized["messages"]) + _estimate_tokens(normalized["system"]),
                      "output": _estimate_tokens(ans.model_dump())}
             span.set_attribute("gen_ai.usage.input_tokens", usage["input"])
@@ -196,7 +198,7 @@ class Bridge:
         latency = round((time.perf_counter() - started) * 1000, 1)
         await self.core.record_usage(provider=BRIDGE_MODEL, model=normalized.get("model") or BRIDGE_MODEL, source="bridge",
                                      execution_id=execution_id, input_tokens=usage["input"], output_tokens=usage["output"],
-                                     cost_usd=0.0, latency_ms=latency, tag=self.tags.pop(task_id, None))
+                                     cost_usd=0.0, latency_ms=latency, tag=tag)
         await self.core.set_status(execution_id, status="succeeded", progress=1.0, message="answered",
                                    result={"tool_calls": [c.name for c in ans.tool_calls], "chars": len(ans.content),
                                            "tokens_estimated": True})
@@ -315,6 +317,11 @@ class Bridge:
                 "by_agent": dict(sorted(agents.items(), key=lambda kv: -kv[1]["served"]))}
 
     async def answer(self, task_id: str, ans: AnswerIn, actor: str) -> dict:
+        # One at a time, so that of two answers to the same request the second is refused.
+        async with self.answer_lock:
+            return await self._answer(task_id, ans, actor)
+
+    async def _answer(self, task_id: str, ans: AnswerIn, actor: str) -> dict:
         async with self.core.sessions() as s:
             task = await s.get(SessionTask, task_id)
             if task is None or task.kind != "llm":
@@ -332,6 +339,10 @@ class Bridge:
                 raise closed(task)
             task.status, task.response, task.resolved_by, task.resolved_at = "resolved", ans.model_dump(), actor, utcnow()
             await s.commit()
+            if fut.done():  # the agent gave up while this was being saved
+                task.status, task.response = "expired", None
+                await s.commit()
+                raise closed(task)
         fut.set_result(ans)
         return {"request_id": task_id, "delivered": True, "tool_calls": [c.name for c in ans.tool_calls]}
 
@@ -455,6 +466,28 @@ def view_in_parts(task: SessionTask) -> dict:
             "instructions": f"This request is too large for one result. `text` is part 1 of {first['parts']} of its JSON. "
                             f"Call read_model_request for parts 2 to {first['parts']} and read all of them before "
                             "answering. " + v["instructions"]}
+
+
+def view_after(task: SessionTask, seen: SessionTask | None) -> dict | None:
+    """Only what is new in a request, for a chat that still has `seen` in its context. An agent sends its whole
+    history with every call, so repeating it would make a run cost the square of its length. None when the request
+    doesn't continue `seen`, or when the new part is too large for one result."""
+    if seen is None or seen.kind != "llm" or seen.id == task.id or seen.payload.get("scrubbed"):
+        return None
+    new, old = task.payload, seen.payload
+    if any(new.get(k) != old.get(k) for k in ("agent", "tag", "format", "system", "tools")):
+        return None
+    before, images_before = old.get("messages") or [], old.get("images") or []
+    messages, images = new.get("messages") or [], new.get("images") or []
+    if not before or len(messages) <= len(before) or messages[:len(before)] != before or images[:len(images_before)] != images_before:
+        return None
+    out = {"request_id": task.id, "continues": seen.id, "agent": new.get("agent"), "new_messages": messages[len(before):],
+           **{k: new[k] for k in ("tool_choice", "max_tokens", "response_format") if new.get(k) is not None}}
+    if len(images) > len(images_before):
+        out["new_images"] = list(range(len(images_before) + 1, len(images) + 1))
+    out["instructions"] = (f"Same system prompt, tools and earlier messages as request {seen.id}; `new_messages` follow them. Answer as "
+                           "before. If you no longer have that request in full, call read_model_request, part 1 onwards, first.")
+    return out if len(json.dumps(out, ensure_ascii=False)) <= PART_CHARS else None
 
 
 def view(task: SessionTask) -> dict:
@@ -630,6 +663,9 @@ def make_router(token: str, core_of) -> APIRouter:
                 await core.record_usage(provider=HEADLESS_MODEL, model=model, source="bridge", execution_id=ex.id, ok=False,
                                         error=str(e)[:500], tag=tag)
                 raise HTTPException(e.status, str(e)) from None
+            except Exception as e:
+                await core.set_status(ex.id, status="failed", error=f"{type(e).__name__}: {e}"[:500])
+                raise
             await core.record_usage(provider=HEADLESS_MODEL, model=model, source="bridge", execution_id=ex.id,
                                     input_tokens=usage["input"], output_tokens=usage["output"], cost_usd=0.0,
                                     latency_ms=round((time.perf_counter() - started) * 1000, 1), tag=tag)
@@ -686,7 +722,7 @@ def make_router(token: str, core_of) -> APIRouter:
                 "headless": {"model": HEADLESS_MODEL, **request.app.state.headless.status()}}
 
     @router.get("/api/bridge/next")
-    async def next_request(request: Request, wait: float = 50, split: bool = False,
+    async def next_request(request: Request, wait: float = 50, split: bool = False, after: str | None = None,
                            authorization: str = Header(default=""), x_companion_actor: str = Header(default="api")):
         # Splitting is opt-in: an MCP server from before read_model_request could not fetch the rest.
         check(authorization, "")
@@ -694,6 +730,11 @@ def make_router(token: str, core_of) -> APIRouter:
         task = await b.next_request(min(max(wait, 0), 55), x_companion_actor)
         if task is None:
             return {"request": None}
+        if after:
+            async with core_of(request).sessions() as s:
+                delta = view_after(task, await s.get(SessionTask, after))
+            if delta:
+                return {"request": {**delta, **b.timing(task)}}
         return {"request": {**(view_in_parts(task) if split else view(task)), "tag": task.payload.get("tag"), **b.timing(task)}}
 
     @router.get("/api/bridge/stats")
