@@ -53,6 +53,42 @@ async def test_anything_else_comes_in_full(gw):
     assert "continues" not in await next_after(gw, "unknown", SECOND)
 
 
+@pytest.mark.parametrize("before, now", [
+    ({"tool_choice": "required"}, {}),
+    ({}, {"tool_choice": "none"}),
+    ({"max_tokens": 50}, {"max_tokens": None}),
+    ({"response_format": {"type": "json_object"}}, {}),
+])
+async def test_changed_constraints_come_in_full(gw, before, now):
+    seen = await first_step(gw, **before)
+    req = await next_after(gw, seen, SECOND, **now)
+    assert "continues" not in req and len(req["messages"]) == 3
+    assert req["tool_choice"] == now.get("tool_choice") and req["response_format"] is None
+    assert req["max_tokens"] == now.get("max_tokens", 50)  # ask() sends 50 unless told otherwise
+
+
+async def test_unchanged_constraints_still_continue(gw):
+    seen = await first_step(gw, tool_choice="auto", max_tokens=50)
+    req = await next_after(gw, seen, SECOND, tool_choice="auto", max_tokens=50)
+    assert req["continues"] == seen and req["max_tokens"] == 50
+
+
+async def test_rereading_a_continued_request_tells_of_earlier_images(gw):
+    picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+    first = [FIRST[0], {"role": "user", "content": [{"type": "text", "text": "look around"}, picture]}]
+    call = await ask(gw, messages=first, tools=OPENAI_TOOLS)
+    one = await claim(gw)
+    await answer(gw, one, tool_calls=[{"name": "look", "arguments": {}}])
+    await call
+    call = await ask(gw, messages=[*first, *SECOND[2:]], tools=OPENAI_TOOLS)
+    params = {"wait": 0, "split": True, "after": one["request_id"]}
+    two = (await gw.get("/api/bridge/next", params=params)).json()["request"]
+    assert two["continues"] == one["request_id"] and "new_images" not in two
+    assert (await gw.get(f"/api/bridge/{two['request_id']}/parts/1")).json()["images"] == 1
+    await answer(gw, two, content="done")
+    assert (await call).status_code == 200
+
+
 async def test_removed_text_cannot_be_continued(gw):
     gw.core.settings.bridge_retention_days = 0
     seen = await first_step(gw)

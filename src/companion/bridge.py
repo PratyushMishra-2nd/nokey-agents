@@ -453,7 +453,8 @@ def request_part(task: SessionTask, part: int) -> dict:
     parts = max(1, math.ceil(len(text) / PART_CHARS))
     if not 1 <= part <= parts:
         raise HTTPException(404, f"model request {task.id} has parts 1 to {parts}")
-    return {"request_id": task.id, "part": part, "parts": parts, "size_chars": len(text), "truncated": parts > 1,
+    return {"request_id": task.id, **({"images": v["images"]} if "images" in v else {}),
+            "part": part, "parts": parts, "size_chars": len(text), "truncated": parts > 1,
             "text": text[(part - 1) * PART_CHARS:part * PART_CHARS]}
 
 
@@ -475,7 +476,8 @@ def view_after(task: SessionTask, seen: SessionTask | None) -> dict | None:
     if seen is None or seen.kind != "llm" or seen.id == task.id or seen.payload.get("scrubbed"):
         return None
     new, old = task.payload, seen.payload
-    if any(new.get(k) != old.get(k) for k in ("agent", "tag", "format", "system", "tools")):
+    if any(new.get(k) != old.get(k) for k in ("agent", "tag", "format", "system", "tools",
+                                               "tool_choice", "max_tokens", "response_format")):
         return None
     before, images_before = old.get("messages") or [], old.get("images") or []
     messages, images = new.get("messages") or [], new.get("images") or []
@@ -486,7 +488,8 @@ def view_after(task: SessionTask, seen: SessionTask | None) -> dict | None:
     if len(images) > len(images_before):
         out["new_images"] = list(range(len(images_before) + 1, len(images) + 1))
     out["instructions"] = (f"Same system prompt, tools and earlier messages as request {seen.id}; `new_messages` follow them. Answer as "
-                           "before. If you no longer have that request in full, call read_model_request, part 1 onwards, first.")
+                           "before. If you no longer have that request in full, call read_model_request, part 1 onwards, first, "
+                           "and if it returns `images`, look at every one with view_request_image.")
     return out if len(json.dumps(out, ensure_ascii=False)) <= PART_CHARS else None
 
 

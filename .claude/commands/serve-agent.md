@@ -20,7 +20,8 @@ Loop:
    Always answer with `next_wait_seconds` 20: the result's `request` is the next request, already claimed, so
    repeat this step with it. If it has `continues`, it is that earlier request plus `new_messages`; look only at
    the images in `new_images`. If you can no longer see the earlier request in full, read this one with
-   `read_model_request` from part 1.
+   `read_model_request` from part 1, and if that returns `images`, look at every one with
+   `view_request_image`, not only the new ones.
 3. If `request` is null, run this from the repository root as a background command and end your turn. Idle
    minutes: $ARGUMENTS (default 5 if no number was given).
 

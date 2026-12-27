@@ -485,7 +485,8 @@ async def read_model_request(
     part: Annotated[int, Field(ge=1, le=100)],
 ) -> dict[str, Any]:
     """Session model bridge: read one part of a claimed request that wait_for_model_request returned with
-    truncated=true. The `text` of all parts, joined in order, is the request's JSON. Also extends your claim."""
+    truncated=true. The `text` of all parts, joined in order, is the request's JSON. `images` is how many
+    images the whole request has. Also extends your claim."""
     return await _call(ctx, "read_model_request", "GET", f"/api/bridge/{request_id}/parts/{part}")
 
 
